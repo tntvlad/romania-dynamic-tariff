@@ -123,6 +123,16 @@ OPCOM moved to quarter-hourly products on **2025-10-01**; since then a day has
 its OPCOM interval number and exposes the **current 15-minute block** instead
 of an hour-wide average.
 
+**Time reference:** OPCOM's delivery day and interval numbers are in **CET/CEST**,
+not Romanian local time. Interval `1` is 00:00–00:15 CET = **01:00–01:15 local**
+(all year — Romania is always one hour ahead). The integration converts every
+timestamp to EET/EEST, so a price labelled interval `91` is shown at 23:30–23:45
+local, not 22:30–22:45. The last four intervals of an OPCOM day (`93–96`) fall
+between 00:00 and 01:00 local the next calendar day; the first hour of a local
+day therefore uses the previous day's intervals `93–96`. Cards that join
+`raw_yesterday` + `raw_today` + `raw_tomorrow` still form one continuous
+timeline.
+
 The database is migrated automatically on first start of v1.3.0:
 
 - History from before 2025-10-01 (which was only ever published hourly) is
@@ -138,7 +148,7 @@ The database is migrated automatically on first start of v1.3.0:
 | --- | --- |
 | `current hour price` | current 15-minute block price (updates at :00/:15/:30/:45) |
 | `next hour forecast` | price of the next 15-minute block |
-| `peak` was sliced from array positions | **exact OPCOM band** `33–80` = 08:00–20:00 |
+| `peak` was sliced from array positions | **exact OPCOM band** `33–80` = 08:00–20:00 CET (09:00–21:00 local) |
 | `off_peak_1/2` sliced positions | **exact OPCOM bands** `1–32` / `81–96` |
 | `forecast_prices[*].hour` | `forecast_prices[*].interval` + `start` (15-min) |
 | `yesterday/today/tomorrow` | still flat price lists, now 96 entries = true 15-min values |
@@ -198,9 +208,10 @@ Extra attributes: `status` (text, e.g. `Backfilling (42%)` / `Backfill complete`
 - `resolution`: `"15m"`
 - `average`: Daily average price (mean over today's 15-minute prices)
 - `peak`: Average peak price — **exact OPCOM band** intervals `33–80`
-  (08:00–20:00)
+  (08:00–20:00 CET = 09:00–21:00 local)
 - `off_peak_1` / `off_peak_2`: Average off-peak price — exact OPCOM bands
-  intervals `1–32` (00:00–08:00) / `81–96` (20:00–24:00)
+  intervals `1–32` (00:00–08:00 CET = 01:00–09:00 local) / `81–96`
+  (20:00–24:00 CET = 21:00–01:00 local next day)
 - `off_peak`: Combined off-peak average (everything outside the peak band)
 - `min` / `max` / `mean`: Daily price statistics
 - `low_price`: `true` when the current price is below the daily average

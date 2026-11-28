@@ -6,22 +6,33 @@ can be unit-tested with the standard library alone.
 OPCOM publishes day-ahead prices at 15-minute granularity ("PT15M" rows). A
 day has 96 intervals normally, 100 on the autumn DST day (25 real hours) and
 92 on the spring DST day (23 real hours). The integration stores prices keyed
-by the *1-based interval number* OPCOM itself uses, which keeps the mapping to
-real time trivial: interval ``N`` covers ``[00:00 + (N-1)*15min,
-00:00 + N*15min)`` in Romanian local time.
+by the *1-based interval number* OPCOM itself uses.
+
+IMPORTANT: OPCOM delivery days and interval numbers are in CET/CEST, **not**
+Romanian local time. Interval 1 covers 00:00-00:15 CET, i.e. 01:00-01:15
+EET/EEST (the offset is +1 h all year because both zones switch on the same
+UTC instant). Convert through UTC when mapping an interval to local time;
+adding a fixed offset to wall-clock minutes breaks on the 100/92-interval DST
+days.
 """
 from __future__ import annotations
 
 import csv
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 # Market structure ---------------------------------------------------------
 SLOTS_PER_DAY = 96
 MINUTES_PER_INTERVAL = 15
 INTERVAL_RESOLUTION = "15m"
 
+# OPCOM's trading day is a CET/CEST day ("Europe/Berlin"); Romania is always
+# exactly one hour ahead of it (EET = CET+1, EEST = CEST+1).
+OPCOM_TZ = ZoneInfo("Europe/Berlin")
+LOCAL_OFFSET_FROM_OPCOM_HOURS = 1
+
 # Official OPCOM bands (from the export header/banner itself):
-#   ROPEX_DAM_Peak     (33-80)  -> 08:00-20:00
+#   ROPEX_DAM_Peak     (33-80)  -> 08:00-20:00 CET = 09:00-21:00 local
 #   ROPEX_DAM_Off_Peak (1-32) & (81-96)
 PEAK_FROM = 33
 PEAK_TO = 80
@@ -148,37 +159,80 @@ def expand_hourly_to_quarterly(rows: list[dict]) -> list[dict]:
 def interval_from_local_time(
     hour: int, minute: int, max_interval: int = SLOTS_PER_DAY
 ) -> int:
-    """1-based OPCOM interval covering a wall-clock time.
+    """1-based OPCOM interval covering a naive Romanian wall-clock time.
 
-    Clamped to ``[1, max_interval]`` so sparse days behave. On DST transition
-    days wall-clock minutes do not line up with OPCOM's chronological interval
-    numbering - prefer :func:`interval_for_local_now` with a tz-aware clock.
+    OPCOM's clock is one hour behind Romania, so subtract that hour first.
+    Intervals 93-96 returned for 00:00-00:59 local belong to the *previous*
+    OPCOM day. Clamped to ``[1, max_interval]`` so sparse days behave. On DST
+    days wall-clock minutes cannot be mapped unambiguously - prefer
+    :func:`interval_for_local_now` with a tz-aware clock.
     """
-    idx = (hour * 60 + minute) // MINUTES_PER_INTERVAL
+    minutes_local = (hour * 60 + minute) - LOCAL_OFFSET_FROM_OPCOM_HOURS * 60
+    idx = (minutes_local % (24 * 60)) // MINUTES_PER_INTERVAL
     return min(max(idx + 1, 1), max(max_interval, 1))
+
+
+def opcom_day_for_local_now(now, tz) -> date:
+    """OPCOM (CET) delivery day whose intervals cover a local instant.
+
+    Between 00:00 and 00:59 local, prices still belong to the previous OPCOM
+    day: local 00:15 = CET 23:15 of the day before.
+    """
+    return now.astimezone(OPCOM_TZ).date()
 
 
 def interval_for_local_now(now, tz, max_interval: int = SLOTS_PER_DAY) -> int:
     """1-based OPCOM interval covering ``now`` (a tz-aware local datetime).
 
-    OPCOM numbers intervals chronologically through the day, so the right
-    lookup is elapsed time since local midnight, not the wall clock. That keeps
-    the DST days correct too (100 intervals in autumn, 92 in spring).
+    Uses *elapsed* time since CET midnight (not wall-clock minutes), which
+    keeps the 100/92-interval DST days correct: on the autumn transition the
+    repeated CET 02:00 hour maps to intervals 9-16 of a single OPCOM day.
 
     If ``now`` is naive it falls back to the wall-clock approximation.
     """
     if now.tzinfo is None:
         return interval_from_local_time(now.hour, now.minute, max_interval)
-    midnight = tz.localize(datetime.combine(now.date(), datetime.min.time()))
-    elapsed_minutes = (now - midnight).total_seconds() // 60
+    cet_now = now.astimezone(OPCOM_TZ)
+    cet_midnight = datetime.combine(cet_now.date(), datetime.min.time(), tzinfo=OPCOM_TZ)
+    cet_midnight_utc = cet_midnight.astimezone(timezone.utc)
+    elapsed_minutes = (
+        now.astimezone(timezone.utc) - cet_midnight_utc
+    ).total_seconds() // 60
+    # Intervals are numbered by *elapsed* quarters from CET midnight, which is
+    # why this also works on the 100/92-interval DST days: the repeated autumn
+    # hour is numbered twice, the skipped spring hour is not numbered at all.
     idx = int(elapsed_minutes // MINUTES_PER_INTERVAL)
     return min(max(idx + 1, 1), max(max_interval, 1))
 
 
-def interval_start_naive(day: date, interval: int) -> datetime:
-    """Naive local datetime at which a 15-minute interval starts."""
-    return datetime.combine(day, datetime.min.time()) + timedelta(
+def interval_start_utc(day: date, interval: int) -> datetime:
+    """UTC instant at which an OPCOM interval of ``day`` starts."""
+    cet_midnight_utc = datetime.combine(
+        day, datetime.min.time(), tzinfo=OPCOM_TZ
+    ).astimezone(timezone.utc)
+    return cet_midnight_utc + timedelta(
         minutes=(interval - 1) * MINUTES_PER_INTERVAL
+    )
+
+
+def interval_start_local(day: date, interval: int, tz) -> datetime:
+    """Tz-aware local datetime at which an OPCOM interval starts.
+
+    E.g. interval 1 of any day starts at 01:00 Romanian time; the last four
+    intervals (93-96) spill into the following local calendar day.
+    """
+    return interval_start_utc(day, interval).astimezone(tz)
+
+
+def interval_start_naive(day: date, interval: int) -> datetime:
+    """Naive local approximation of an interval start (no DST handling).
+
+    Kept for simple display use; prefer :func:`interval_start_local` whenever
+    a real timezone is available (DST days and the 00:00-01:00 hour).
+    """
+    return datetime.combine(day, datetime.min.time()) + timedelta(
+        minutes=LOCAL_OFFSET_FROM_OPCOM_HOURS * 60
+        + (interval - 1) * MINUTES_PER_INTERVAL
     )
 
 
@@ -229,9 +283,15 @@ def compute_stats(rows: list[dict]) -> dict:
 
 # ---------------------------------------------------------------- slices
 def row_to_slice(day: date, interval: int, price: float, tz) -> dict:
-    """A 15-minute card slice with ISO-localized start/end timestamps."""
-    start_local = tz.localize(interval_start_naive(day, interval))
-    end_local = start_local + timedelta(minutes=MINUTES_PER_INTERVAL)
+    """A 15-minute card slice with ISO-localized start/end timestamps.
+
+    ``day`` is the OPCOM (CET) delivery day; timestamps are converted to local
+    time through UTC so DST days and the 00:00-01:00 local hour are exact.
+    """
+    start_utc = interval_start_utc(day, interval)
+    end_utc = start_utc + timedelta(minutes=MINUTES_PER_INTERVAL)
+    start_local = start_utc.astimezone(tz)
+    end_local = end_utc.astimezone(tz)
     return {
         "start": start_local.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "end": end_local.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -240,8 +300,8 @@ def row_to_slice(day: date, interval: int, price: float, tz) -> dict:
 
 
 def forecast_entry(day: date, interval: int, price: float, tz) -> dict:
-    """A forecast entry for one 15-minute interval of the next day."""
-    start_local = tz.localize(interval_start_naive(day, interval))
+    """A forecast entry for one 15-minute interval of the next OPCOM day."""
+    start_local = interval_start_local(day, interval, tz)
     return {
         "timestamp": start_local.strftime("%Y-%m-%d %H:%M:%S"),
         "start": start_local.isoformat(),

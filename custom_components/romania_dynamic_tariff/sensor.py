@@ -584,18 +584,31 @@ class DynamicDataCoordinator(DataUpdateCoordinator):
         today_rows = await self.database.async_get_day(today.strftime("%Y-%m-%d"))
         tomorrow_rows = await self.database.async_get_day(tomorrow.strftime("%Y-%m-%d"))
 
+        # OPCOM interval numbers and delivery days are in CET, one hour behind
+        # Romania. Between 00:00 and 00:59 local the active prices are the
+        # *last* intervals (93-96) of the previous OPCOM day.
+        opcom_day = core.opcom_day_for_local_now(now, ROMANIAN_TIMEZONE)
+        if opcom_day == yesterday:
+            active_rows, next_day_rows = yesterday_rows, today_rows
+        elif opcom_day == today:
+            active_rows, next_day_rows = today_rows, tomorrow_rows
+        else:
+            active_rows, next_day_rows = [], []
+
         # Current 15-minute block. Sparse days (a few intervals without a
         # published price) fall back to the most recent stored interval.
-        today_by_interval = {int(r["interval"]): float(r["price"]) for r in today_rows}
-        max_interval_today = max(today_by_interval, default=core.SLOTS_PER_DAY)
+        active_by_interval = {
+            int(r["interval"]): float(r["price"]) for r in active_rows
+        }
+        max_interval_active = max(active_by_interval, default=core.SLOTS_PER_DAY)
         current_interval = core.interval_for_local_now(
-            now, ROMANIAN_TIMEZONE, max_interval_today
+            now, ROMANIAN_TIMEZONE, max_interval_active
         )
-        current_price = today_by_interval.get(current_interval)
-        if current_price is None and today_by_interval:
-            older = [iv for iv in today_by_interval if iv <= current_interval]
-            current_price = today_by_interval[
-                max(older) if older else max(today_by_interval)
+        current_price = active_by_interval.get(current_interval)
+        if current_price is None and active_by_interval:
+            older = [iv for iv in active_by_interval if iv <= current_interval]
+            current_price = active_by_interval[
+                max(older) if older else max(active_by_interval)
             ]
         if current_price is None:
             current_price = 0.0
@@ -632,10 +645,11 @@ class DynamicDataCoordinator(DataUpdateCoordinator):
             for r in tomorrow_rows
         ]
 
-        # Next 15-minute block price (this day, else the start of tomorrow).
-        next_interval_price = today_by_interval.get(current_interval + 1)
-        if next_interval_price is None and forecast_prices:
-            next_interval_price = forecast_prices[0]["price"]
+        # Next 15-minute block price: next interval of the active OPCOM day,
+        # else the first interval of the following OPCOM day (midnight hour).
+        next_interval_price = active_by_interval.get(current_interval + 1)
+        if next_interval_price is None and next_day_rows:
+            next_interval_price = float(next_day_rows[0]["price"])
         if next_interval_price is None:
             next_interval_price = 0.0
 
